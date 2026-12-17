@@ -130,6 +130,7 @@ pub struct BrainConfig {
     pub endpoint: Option<String>,
     pub api_key: Option<String>,
     pub voice_enabled: bool,
+    pub voice_name: Option<String>,
     pub system_prompt: String,
     pub proactivity: bool,
     pub proactive_video: bool,

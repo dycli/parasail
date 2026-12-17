@@ -446,6 +446,7 @@ pub fn build_brain_config(config: &Config, voice_enabled: bool) -> BrainConfig {
         endpoint: config.endpoint.clone(),
         api_key: None,
         voice_enabled,
+        voice_name: Some(config.voice_name.clone()),
         system_prompt: config
             .system_prompt
             .clone()
@@ -487,8 +488,10 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
 
     let mut pending_calls: HashMap<String, (String, String, Value)> = HashMap::new();
     let mut speaking = false;
+    let mut playback_ends_at = Instant::now();
     let mut last_transcript = String::new();
     let mut last_sent_frame: Option<CapturedFrame> = None;
+    let aec_active = audio.as_ref().is_some_and(|a| a.aec_active);
 
     emit_status(
         &hud,
@@ -581,7 +584,12 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     None => std::future::pending().await,
                 }
             } => {
-                if runtime.safety.state == SafetyState::Running {
+                // Without active PipeWire AEC3 nodes, suppress mic frames while
+                // our own speaker output is playing (+ 450ms room reverb tail)
+                // so speaker audio cannot trigger a self-interruption loop.
+                let echo_gated = !aec_active
+                    && Instant::now() < playback_ends_at + Duration::from_millis(450);
+                if runtime.safety.state == SafetyState::Running && !echo_gated {
                     let _ = brain.send(BrainEventIn::AudioIn(pcm)).await;
                 }
             }
@@ -657,6 +665,10 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                 match ev {
                     BrainEventOut::AudioOut(pcm) => {
                         speaking = true;
+                        // 24 kHz mono s16le = 48 bytes per millisecond.
+                        let chunk_ms = (pcm.len() as u64 / 48).max(1);
+                        let now = Instant::now();
+                        playback_ends_at = playback_ends_at.max(now) + Duration::from_millis(chunk_ms);
                         if let Some(ref a) = audio {
                             let _ = a.tx_spk.send(PlaybackCmd::Pcm(pcm)).await;
                         }
@@ -697,6 +709,7 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     }
                     BrainEventOut::Interrupt => {
                         speaking = false;
+                        playback_ends_at = Instant::now();
                         if let Some(ref a) = audio {
                             a.interrupt().await;
                         }

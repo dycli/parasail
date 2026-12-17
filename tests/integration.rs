@@ -31,6 +31,7 @@ fn test_brain_config(driver: DriverKind, endpoint: String) -> BrainConfig {
         endpoint: Some(endpoint),
         api_key: Some("test-secret-key".into()),
         voice_enabled: true,
+        voice_name: Some("Charon".into()),
         system_prompt: "You are a test assistant.".into(),
         proactivity: true,
         proactive_video: false,

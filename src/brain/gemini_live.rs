@@ -19,6 +19,7 @@ use crate::brain::{BrainConfig, BrainEventIn, BrainEventOut, LiveBrain, resolve_
 
 pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const DEFAULT_GEMINI_MODEL: &str = "models/gemini-4-live";
+pub const DEFAULT_GEMINI_VOICE: &str = "Charon";
 
 pub struct GeminiLiveBrain {
     tx_in: mpsc::Sender<BrainEventIn>,
@@ -110,12 +111,28 @@ pub fn build_setup_payload(config: &BrainConfig, resume_handle: Option<&str>) ->
         _ => json!({}),
     };
 
+    let mut generation_config = json!({
+        "responseModalities": modalities,
+        "mediaResolution": "MEDIA_RESOLUTION_MEDIUM"
+    });
+    if config.voice_enabled {
+        let voice = config
+            .voice_name
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(DEFAULT_GEMINI_VOICE);
+        generation_config["speechConfig"] = json!({
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": voice
+                }
+            }
+        });
+    }
+
     let mut setup = json!({
         "model": model,
-        "generationConfig": {
-            "responseModalities": modalities,
-            "mediaResolution": "MEDIA_RESOLUTION_MEDIUM"
-        },
+        "generationConfig": generation_config,
         "contextWindowCompression": {
             "slidingWindow": {}
         },

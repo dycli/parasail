@@ -30,6 +30,7 @@ pub struct Config {
     pub proactive_video: bool,
     pub speech_url: Option<String>,
     pub bridge_url: Option<String>,
+    pub voice_name: String,
     pub aec_source: String,
     pub aec_sink: String,
     pub system_prompt: Option<String>,
@@ -56,6 +57,7 @@ impl Default for Config {
             proactive_video: false,
             speech_url: None,
             bridge_url: None,
+            voice_name: "Charon".to_owned(),
             aec_source: "parasail-aec-source".to_owned(),
             aec_sink: "parasail-aec-sink".to_owned(),
             system_prompt: None,
@@ -164,6 +166,11 @@ impl Config {
             && !v.trim().is_empty()
         {
             self.bridge_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("PARASAIL_VOICE")
+            && !v.trim().is_empty()
+        {
+            self.voice_name = v;
         }
     }
 }

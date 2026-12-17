@@ -35,6 +35,8 @@ pub enum PlaybackCmd {
 pub struct AudioDuplex {
     pub rx_mic: mpsc::Receiver<Vec<u8>>,
     pub tx_spk: mpsc::Sender<PlaybackCmd>,
+    /// True when both PipeWire WebRTC AEC3 virtual nodes are active.
+    pub aec_active: bool,
     capture_task: tokio::task::JoinHandle<()>,
     playback_task: tokio::task::JoinHandle<()>,
 }
@@ -45,8 +47,15 @@ impl AudioDuplex {
     /// present in PipeWire or falling back to system defaults.
     pub fn start(aec_source: &str, aec_sink: &str) -> Result<Self> {
         let probe = probe_pipewire(aec_source, aec_sink);
-        let source_target = probe.aec_source_detected.then(|| aec_source.to_owned());
-        let sink_target = probe.aec_sink_detected.then(|| aec_sink.to_owned());
+        let aec_active = probe.aec_source_detected && probe.aec_sink_detected;
+        let source_target = aec_active.then(|| aec_source.to_owned());
+        let sink_target = aec_active.then(|| aec_sink.to_owned());
+        tracing::info!(
+            aec_active,
+            aec_source_detected = probe.aec_source_detected,
+            aec_sink_detected = probe.aec_sink_detected,
+            "starting PipeWire audio duplex"
+        );
 
         let (tx_mic, rx_mic) = mpsc::channel::<Vec<u8>>(64);
         let (tx_spk, rx_spk) = mpsc::channel::<PlaybackCmd>(64);
@@ -84,6 +93,7 @@ impl AudioDuplex {
         Ok(Self {
             rx_mic,
             tx_spk,
+            aec_active,
             capture_task,
             playback_task,
         })
