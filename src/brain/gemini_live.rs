@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::brain::tools::to_gemini_tools;
 use crate::brain::{BrainConfig, BrainEventIn, BrainEventOut, LiveBrain, resolve_secret};
 
-pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.BidiGenerateContent";
+pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const DEFAULT_GEMINI_MODEL: &str = "models/gemini-4-live";
 
 pub struct GeminiLiveBrain {
@@ -242,10 +242,11 @@ async fn run_gemini_loop(
 
         let mut need_reconnect = false;
         let mut client_closed = false;
+        let mut setup_ready = false;
 
         loop {
             tokio::select! {
-                maybe_in = rx_in.recv() => {
+                maybe_in = rx_in.recv(), if setup_ready => {
                     match maybe_in {
                         Some(ev) => {
                             let payload = encode_outbound_event(ev);
@@ -265,25 +266,60 @@ async fn run_gemini_loop(
                 maybe_msg = stream.next() => {
                     match maybe_msg {
                         Some(Ok(Message::Text(txt))) => {
-                            if handle_server_json(&txt, &mut resume_handle, &tx_out).await {
+                            let (saw_setup, go_away) = handle_server_json(&txt, &mut resume_handle, &tx_out).await;
+                            if saw_setup {
+                                setup_ready = true;
+                            }
+                            if go_away {
                                 need_reconnect = true;
                                 let _ = sink.close().await;
                                 break;
                             }
                         }
                         Some(Ok(Message::Binary(bin))) => {
-                            if let Ok(txt) = std::str::from_utf8(&bin)
-                                && handle_server_json(txt, &mut resume_handle, &tx_out).await
-                            {
-                                need_reconnect = true;
-                                let _ = sink.close().await;
-                                break;
+                            if let Ok(txt) = std::str::from_utf8(&bin) {
+                                let (saw_setup, go_away) = handle_server_json(txt, &mut resume_handle, &tx_out).await;
+                                if saw_setup {
+                                    setup_ready = true;
+                                }
+                                if go_away {
+                                    need_reconnect = true;
+                                    let _ = sink.close().await;
+                                    break;
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
                             let _ = sink.send(Message::Pong(p)).await;
                         }
-                        Some(Ok(Message::Close(_))) | None => {
+                        Some(Ok(Message::Close(frame))) => {
+                            if let Some(cf) = frame {
+                                let _ = tx_out
+                                    .send(BrainEventOut::Error(format!(
+                                        "gemini-live closed ({}): {}",
+                                        cf.code, cf.reason
+                                    )))
+                                    .await;
+                            } else if !setup_ready {
+                                let _ = tx_out
+                                    .send(BrainEventOut::Error(
+                                        "gemini-live closed before setupComplete".to_owned(),
+                                    ))
+                                    .await;
+                            }
+                            if resume_handle.is_some() {
+                                need_reconnect = true;
+                            }
+                            break;
+                        }
+                        None => {
+                            if !setup_ready {
+                                let _ = tx_out
+                                    .send(BrainEventOut::Error(
+                                        "gemini-live stream ended before setupComplete".to_owned(),
+                                    ))
+                                    .await;
+                            }
                             if resume_handle.is_some() {
                                 need_reconnect = true;
                             }
@@ -313,18 +349,19 @@ async fn run_gemini_loop(
     }
 }
 
-/// Processes a Gemini Live JSON frame. Returns `true` when `goAway` requires
-/// an immediate transparent session resumption reconnect.
+/// Processes a Gemini Live JSON frame. Returns `(saw_setup_complete, go_away)`.
 async fn handle_server_json(
     raw: &str,
     resume_handle: &mut Option<String>,
     tx_out: &mpsc::Sender<BrainEventOut>,
-) -> bool {
+) -> (bool, bool) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return false;
+        return (false, false);
     };
 
+    let mut saw_setup = false;
     if val.get("setupComplete").is_some() {
+        saw_setup = true;
         let _ = tx_out
             .send(BrainEventOut::StatusNote(
                 "gemini-live setup complete".to_owned(),
@@ -441,8 +478,8 @@ async fn handle_server_json(
                 "gemini-live goAway received; triggering transparent resume".to_owned(),
             ))
             .await;
-        return true;
+        return (saw_setup, true);
     }
 
-    false
+    (saw_setup, false)
 }

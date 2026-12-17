@@ -727,10 +727,10 @@ xkb_keycodes "evdev_us" {
     <HOME> = 110; <UP> = 111; <PGUP> = 112; <LEFT> = 113; <RGHT> = 114;
     <END> = 115; <DOWN> = 116; <PGDN> = 117; <INS> = 118; <DELE> = 119;
     <LWIN> = 133;
+    indicator 1 = "Caps Lock";
 };
 
 xkb_types "basic" {
-    virtual_modifiers Alt, Super;
     type "ONE_LEVEL" {
         modifiers = none;
         level_name[Level1] = "Any";
@@ -751,7 +751,9 @@ xkb_types "basic" {
 };
 
 xkb_compatibility "basic" {
-    virtual_modifiers Alt, Super;
+    indicator "Caps Lock" {
+        modifiers = Lock;
+    };
     interpret Shift_L+AnyOf(all) { action = SetMods(modifiers=Shift); };
     interpret Shift_R+AnyOf(all) { action = SetMods(modifiers=Shift); };
     interpret Control_L+AnyOf(all) { action = SetMods(modifiers=Control); };

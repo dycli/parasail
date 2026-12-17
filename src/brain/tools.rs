@@ -202,12 +202,25 @@ pub fn to_gemini_tools(tools: &[ToolDeclaration]) -> Value {
     let decls: Vec<Value> = tools
         .iter()
         .map(|t| {
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "behavior": "NON_BLOCKING",
-                "parameters": t.parameters
-            })
+            let empty_object = t
+                .parameters
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.is_empty());
+            if empty_object {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "behavior": "NON_BLOCKING"
+                })
+            } else {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "behavior": "NON_BLOCKING",
+                    "parameters": t.parameters
+                })
+            }
         })
         .collect();
     json!([{ "functionDeclarations": decls }])

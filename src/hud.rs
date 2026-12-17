@@ -3,6 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -80,9 +81,17 @@ pub enum HudCommand {
     ClearAnnotations,
 }
 
+#[derive(Default)]
+struct HudSnapshot {
+    last_status: Option<String>,
+    last_annotations: Option<String>,
+    pending_confirm: Option<String>,
+}
+
 pub struct HudServer {
     socket_path: PathBuf,
     tx_events: broadcast::Sender<String>,
+    snapshot: Arc<Mutex<HudSnapshot>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -105,7 +114,9 @@ impl HudServer {
 
         let (tx_events, _) = broadcast::channel::<String>(128);
         let (tx_cmds, rx_cmds) = mpsc::channel::<HudCommand>(64);
+        let snapshot = Arc::new(Mutex::new(HudSnapshot::default()));
         let tx_events_bg = tx_events.clone();
+        let snapshot_bg = snapshot.clone();
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -114,9 +125,30 @@ impl HudServer {
                 };
                 let mut rx_ev = tx_events_bg.subscribe();
                 let tx_cmd = tx_cmds.clone();
+                // Snapshot current state immediately so late-connecting HUD
+                // clients (e.g. Quickshell polling every 1.5s) light up at once.
+                let initial_lines: Vec<String> = {
+                    let guard = snapshot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    [
+                        guard.last_status.clone(),
+                        guard.last_annotations.clone(),
+                        guard.pending_confirm.clone(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+                };
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let write_task = tokio::spawn(async move {
+                        for line in initial_lines {
+                            if writer.write_all(line.as_bytes()).await.is_err()
+                                || writer.write_all(b"\n").await.is_err()
+                                || writer.flush().await.is_err()
+                            {
+                                return;
+                            }
+                        }
                         while let Ok(line) = rx_ev.recv().await {
                             if writer.write_all(line.as_bytes()).await.is_err() {
                                 break;
@@ -156,6 +188,7 @@ impl HudServer {
             Self {
                 socket_path,
                 tx_events,
+                snapshot,
                 accept_task,
             },
             rx_cmds,
@@ -168,6 +201,21 @@ impl HudServer {
 
     pub fn emit(&self, event: &HudEvent) {
         if let Ok(line) = serde_json::to_string(event) {
+            if let Ok(mut guard) = self.snapshot.lock() {
+                match event {
+                    HudEvent::Status { .. } => guard.last_status = Some(line.clone()),
+                    HudEvent::Annotations { items } => {
+                        guard.last_annotations = if items.is_empty() {
+                            None
+                        } else {
+                            Some(line.clone())
+                        };
+                    }
+                    HudEvent::ConfirmRequest { .. } => guard.pending_confirm = Some(line.clone()),
+                    HudEvent::ConfirmClear => guard.pending_confirm = None,
+                    HudEvent::SteerPrompt { .. } => {}
+                }
+            }
             let _ = self.tx_events.send(line);
         }
     }
@@ -242,6 +290,18 @@ mod tests {
             .unwrap();
         let decoded: HudEvent = serde_json::from_str(&line).unwrap();
         assert_eq!(decoded, status);
+
+        // A late-connecting HUD client must receive the latest cached status immediately.
+        let late_client = UnixStream::connect(&sock).await.unwrap();
+        let mut late_reader = BufReader::new(late_client).lines();
+        let replayed =
+            tokio::time::timeout(std::time::Duration::from_secs(2), late_reader.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        let decoded_late: HudEvent = serde_json::from_str(&replayed).unwrap();
+        assert_eq!(decoded_late, status);
 
         // Send a ctl command and verify server receives it.
         send_ctl_command(&sock, &HudCommand::Confirm { id: "cfm-1".into() })

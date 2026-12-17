@@ -63,7 +63,9 @@ impl DesktopRuntime {
         let safety = SafetyKernel::new(config.mode, config.confirm_destructive);
         let capture =
             CaptureBackend::connect(config.wayland_display.as_deref(), config.output.clone()).ok();
-        let input = InputBackend::connect(config.wayland_display.clone()).ok();
+        // Connect virtual pointer/keyboard lazily in `ensure_input()` so read-only
+        // Guide sessions never attach virtual input devices to the compositor.
+        let input = None;
         let ipc = detect_compositor(config.wayland_display.clone(), config.sway_sock.clone()).ok();
         Self {
             config,
@@ -477,7 +479,7 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
         None
     };
 
-    let evdev = if config.mode == SafetyMode::Drive {
+    let mut evdev = if config.mode == SafetyMode::Drive {
         Some(EvdevMonitor::open_all())
     } else {
         None
@@ -607,6 +609,9 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     HudCommand::ToggleMode => {
                         runtime.safety.toggle_mode();
                         runtime.release_all_inputs();
+                        if runtime.safety.mode == SafetyMode::Drive && evdev.is_none() {
+                            evdev = Some(EvdevMonitor::open_all());
+                        }
                     }
                     HudCommand::TextSteer { text } => {
                         if !text.trim().is_empty() {
