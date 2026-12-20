@@ -845,3 +845,171 @@ async fn mcp_parasail_task_runs_bounded_modular_loop() {
     );
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn compound_burst_tools_enforce_safety_and_expose_schemas() {
+    use parasail::brain::tools::default_tools;
+    use parasail::mcp::mcp_tool_definitions;
+    use parasail::session::{adaptive_frame_interval, is_mutating_tool};
+
+    // Schemas expose all three compound speed tools.
+    let tool_names: Vec<String> = default_tools().into_iter().map(|t| t.name).collect();
+    for expected in ["click_and_type", "click_element", "batch"] {
+        assert!(
+            tool_names.iter().any(|n| n == expected),
+            "default_tools missing {expected}"
+        );
+        assert!(is_mutating_tool(expected));
+    }
+    assert!(!is_mutating_tool("atspi_find"));
+    assert!(!is_mutating_tool("zoom_region"));
+
+    let mcp_defs = mcp_tool_definitions();
+    let action_enum = mcp_defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "parasail_action")
+        .unwrap()["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    for expected in ["click_and_type", "click_element", "batch"] {
+        assert!(
+            action_enum.iter().any(|v| v == expected),
+            "parasail_action enum missing {expected}"
+        );
+    }
+
+    // Adaptive cadence bursts fast after activity and backs off when idle.
+    assert_eq!(
+        adaptive_frame_interval(1000, true),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        adaptive_frame_interval(1000, false),
+        Duration::from_millis(1000)
+    );
+    assert_eq!(
+        adaptive_frame_interval(150, true),
+        Duration::from_millis(200)
+    );
+
+    // Guide mode strictly blocks all compound tools.
+    let guide_cfg = Config {
+        mode: SafetyMode::Guide,
+        wayland_display: Some("/nonexistent/wayland".into()),
+        sway_sock: Some("/nonexistent/sway.sock".into()),
+        ..Default::default()
+    };
+    let mut guide_mcp = McpServer::from_runtime(DesktopRuntime::init(guide_cfg));
+    for payload in [
+        json!({ "action": "click_and_type", "x": 0.5, "y": 0.5, "text": "hello" }),
+        json!({ "action": "click_element", "query": "Search" }),
+        json!({ "action": "batch", "steps": [{ "action": "type_text", "text": "hi" }] }),
+    ] {
+        let resp = guide_mcp
+            .handle_request(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "parasail_action", "arguments": payload }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+    }
+
+    // Drive mode pre-validates EVERY step of a batch before running step 1:
+    // a destructive step #2 must block the whole batch for local HUD confirmation
+    // even when step #1 is a harmless click (no Wayland input attempted!).
+    let drive_cfg = Config {
+        mode: SafetyMode::Drive,
+        wayland_display: Some("/nonexistent/wayland".into()),
+        sway_sock: Some("/nonexistent/sway.sock".into()),
+        ..Default::default()
+    };
+    let mut drive_mcp = McpServer::from_runtime(DesktopRuntime::init(drive_cfg));
+    let blocked = drive_mcp
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "parasail_action",
+                "arguments": {
+                    "action": "batch",
+                    "steps": [
+                        { "action": "click", "x": 0.5, "y": 0.5 },
+                        { "action": "type_text", "text": "rm -rf /tmp/boom" }
+                    ]
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(blocked["result"]["isError"], true);
+    assert!(
+        blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("local HUD confirmation")
+    );
+    assert!(matches!(
+        drive_mcp.runtime.safety.state,
+        SafetyState::Reviewing(_)
+    ));
+
+    // Invalid batch boundaries (empty or >12 steps) fail cleanly.
+    let drive_cfg2 = Config {
+        mode: SafetyMode::Autonomous,
+        wayland_display: Some("/nonexistent/wayland".into()),
+        sway_sock: Some("/nonexistent/sway.sock".into()),
+        ..Default::default()
+    };
+    let mut auto_mcp = McpServer::from_runtime(DesktopRuntime::init(drive_cfg2));
+    let empty_resp = auto_mcp
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "parasail_action", "arguments": { "action": "batch", "steps": [] } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(empty_resp["result"]["isError"], true);
+
+    let too_many: Vec<Value> = (0..13)
+        .map(|_| json!({ "action": "wait_ms", "ms": 1 }))
+        .collect();
+    let over_resp = auto_mcp
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "parasail_action", "arguments": { "action": "batch", "steps": too_many } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(over_resp["result"]["isError"], true);
+
+    // Wait-only batch executes cleanly without touching Wayland.
+    let wait_resp = auto_mcp
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "parasail_action",
+                "arguments": { "action": "batch", "steps": [{ "action": "wait_ms", "ms": 5 }] }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(wait_resp["result"]["isError"], false);
+}

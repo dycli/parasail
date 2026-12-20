@@ -16,7 +16,7 @@ use crate::brain::tools::default_tools;
 use crate::brain::{BrainConfig, BrainEventIn, BrainEventOut, LiveBrain, connect_brain};
 use crate::config::Config;
 use crate::hud::{AnnotationItem, HudCommand, HudEvent, HudServer};
-use crate::runtime::atspi::AtspiClient;
+use crate::runtime::atspi::{AtspiClient, AtspiElement};
 use crate::runtime::audio::{AudioDuplex, PlaybackCmd};
 use crate::runtime::capture::{
     CaptureBackend, CapturedFrame, CropFormat, ZoomRegion, frame_diff_score, zoom_region,
@@ -30,11 +30,63 @@ use crate::safety::{
 };
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are Parasail, a concise, accurate real-time Wayland desktop assistant. \
+You are Parasail, a concise, fast, accurate real-time Wayland desktop assistant. \
 You see the user's screen and can inspect AT-SPI2 accessibility elements, zoom into small controls, \
 annotate the HUD overlay, or (when permitted by mode) operate the pointer and keyboard. \
 In Guide mode you are strictly read-only: explain and annotate, never attempt to click or type. \
+For speed in Drive/Autonomous mode, prefer compound tools (`click_and_type`, `click_element`, `batch`) \
+to complete multi-step UI sequences in a single turn instead of chaining separate click/type/hotkey calls. \
 Always prefer exact AT-SPI2 or zoomed coordinates over guessing.";
+
+const MAX_BATCH_STEPS: usize = 12;
+const MAX_BATCH_WAIT_MS: u64 = 1_000;
+const POST_ACTION_SETTLE_MS: u64 = 35;
+const BURST_WINDOW: Duration = Duration::from_secs(3);
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "scroll"
+            | "type_text"
+            | "hotkey"
+            | "focus_window"
+            | "click_and_type"
+            | "click_element"
+            | "batch"
+    )
+}
+
+enum BatchStep {
+    Action {
+        name: String,
+        args: Value,
+        kind: ActionKind,
+    },
+    Wait(Duration),
+}
+
+pub fn adaptive_frame_interval(config_interval_ms: u64, in_burst: bool) -> Duration {
+    let idle_ms = config_interval_ms.max(200);
+    if in_burst {
+        Duration::from_millis(idle_ms.clamp(120, 250))
+    } else {
+        Duration::from_millis(idle_ms)
+    }
+}
+
+async fn encode_jpeg_async(
+    frame: CapturedFrame,
+    max_width: Option<u32>,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
+    tokio::task::spawn_blocking(move || frame.encode_jpeg(max_width, quality))
+        .await
+        .context("JPEG encoder task panicked")?
+}
 
 #[derive(Debug)]
 pub enum ToolOutcome {
@@ -54,6 +106,7 @@ pub struct DesktopRuntime {
     pub capture: Option<CaptureBackend>,
     pub input: Option<InputBackend>,
     pub ipc: Option<Box<dyn CompositorIpc>>,
+    pub atspi: Option<AtspiClient>,
     pub last_frame: Option<CapturedFrame>,
     pub annotations: Vec<AnnotationItem>,
 }
@@ -73,9 +126,29 @@ impl DesktopRuntime {
             capture,
             input,
             ipc,
+            atspi: None,
             last_frame: None,
             annotations: Vec::new(),
         }
+    }
+
+    /// Queries AT-SPI2 using a cached D-Bus session connection, reconnecting
+    /// once automatically if the cached bus connection dropped.
+    pub async fn find_atspi_elements(
+        &mut self,
+        query: Option<&str>,
+        role: Option<&str>,
+        max_results: usize,
+    ) -> Result<Vec<AtspiElement>> {
+        if let Some(ref client) = self.atspi
+            && let Ok(items) = client.find_elements(query, role, max_results).await
+        {
+            return Ok(items);
+        }
+        let client = AtspiClient::connect().await?;
+        let items = client.find_elements(query, role, max_results).await?;
+        self.atspi = Some(client);
+        Ok(items)
     }
 
     pub fn output_extent(&self) -> (u32, u32) {
@@ -134,6 +207,20 @@ impl DesktopRuntime {
         let (out_w, out_h) = self.output_extent();
         let (win_title, app_id) = self.focused_window_context();
 
+        if matches!(name, "click_and_type" | "click_element" | "batch") {
+            return self
+                .execute_compound_tool(
+                    name,
+                    args,
+                    out_w,
+                    out_h,
+                    win_title.as_deref(),
+                    app_id.as_deref(),
+                    hud,
+                )
+                .await;
+        }
+
         let action_kind = match parse_action_kind(name, args, out_w, out_h) {
             Ok(a) => a,
             Err(e) => return ToolOutcome::Denied(e.to_string()),
@@ -168,6 +255,154 @@ impl DesktopRuntime {
             Ok(val) => ToolOutcome::Executed(val),
             Err(e) => ToolOutcome::Denied(e.to_string()),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_compound_tool(
+        &mut self,
+        name: &str,
+        args: &Value,
+        out_w: u32,
+        out_h: u32,
+        win_title: Option<&str>,
+        app_id: Option<&str>,
+        hud: Option<&HudServer>,
+    ) -> ToolOutcome {
+        let mut matched_element: Option<Value> = None;
+
+        let steps = match name {
+            "click_and_type" => match expand_click_and_type(args, out_w, out_h) {
+                Ok(s) => s,
+                Err(e) => return ToolOutcome::Denied(e.to_string()),
+            },
+            "batch" => match expand_batch_steps(args, out_w, out_h) {
+                Ok(s) => s,
+                Err(e) => return ToolOutcome::Denied(e.to_string()),
+            },
+            "click_element" => {
+                // Fast-fail read-only / paused / terminated states before D-Bus lookup.
+                let probe = ActionKind::Click {
+                    x: 0,
+                    y: 0,
+                    context: None,
+                };
+                if (self.safety.mode == SafetyMode::Guide
+                    || !matches!(self.safety.state, SafetyState::Running))
+                    && let SafetyDecision::Deny(reason) =
+                        self.safety.evaluate(&probe, win_title, app_id)
+                {
+                    return ToolOutcome::Denied(reason);
+                }
+                let query = args.get("query").and_then(Value::as_str);
+                let role = args.get("role").and_then(Value::as_str);
+                if query.is_none() && role.is_none() {
+                    return ToolOutcome::Denied(
+                        "click_element requires 'query' and/or 'role'".to_owned(),
+                    );
+                }
+                let elements = match self.find_atspi_elements(query, role, 12).await {
+                    Ok(el) => el,
+                    Err(e) => return ToolOutcome::Denied(format!("AT-SPI2 lookup failed: {e}")),
+                };
+                let Some(target) = elements.into_iter().find(|e| e.center.is_some()) else {
+                    return ToolOutcome::Denied(format!(
+                        "no visible AT-SPI2 element found for query={query:?} role={role:?}"
+                    ));
+                };
+                let (cx, cy) = target.center.unwrap();
+                let label = if !target.name.is_empty() {
+                    target.name.clone()
+                } else {
+                    target.role.clone()
+                };
+                matched_element = Some(json!({
+                    "app": target.app,
+                    "role": target.role,
+                    "name": target.name,
+                    "center": [cx, cy]
+                }));
+                let mut synth = json!({
+                    "x": cx,
+                    "y": cy,
+                    "normalized": false,
+                    "context": label
+                });
+                if let Some(t) = args.get("text").and_then(Value::as_str) {
+                    synth["text"] = json!(t);
+                }
+                if let Some(cf) = args.get("clear_first").and_then(Value::as_bool) {
+                    synth["clear_first"] = json!(cf);
+                }
+                if let Some(pe) = args.get("press_enter").and_then(Value::as_bool) {
+                    synth["press_enter"] = json!(pe);
+                }
+                match expand_click_and_optional_type(&synth, out_w, out_h) {
+                    Ok(s) => s,
+                    Err(e) => return ToolOutcome::Denied(e.to_string()),
+                }
+            }
+            other => return ToolOutcome::Denied(format!("unsupported compound tool '{other}'")),
+        };
+
+        // Pre-validate EVERY step through SafetyKernel before executing any input.
+        for step in &steps {
+            if let BatchStep::Action { kind, .. } = step {
+                match self.safety.evaluate(kind, win_title, app_id) {
+                    SafetyDecision::Allow => {}
+                    SafetyDecision::Deny(reason) => return ToolOutcome::Denied(reason),
+                    SafetyDecision::RequireConfirm(pending) => {
+                        if let Some(h) = hud {
+                            h.emit(&HudEvent::ConfirmRequest {
+                                id: pending.id.clone(),
+                                action: pending.action.clone(),
+                                reason: pending.reason.clone(),
+                            });
+                        }
+                        return ToolOutcome::PendingConfirm {
+                            pending,
+                            tool_name: name.to_owned(),
+                            args: args.clone(),
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                BatchStep::Wait(dur) => {
+                    tokio::time::sleep(dur).await;
+                    results.push(json!({ "ok": true, "action": "wait_ms", "ms": dur.as_millis() }));
+                }
+                BatchStep::Action {
+                    name: step_name,
+                    args: step_args,
+                    kind,
+                } => match self
+                    .dispatch_allowed(&step_name, &step_args, &kind, out_w, out_h, hud)
+                    .await
+                {
+                    Ok(val) => results.push(val),
+                    Err(e) => {
+                        return ToolOutcome::Denied(format!(
+                            "{name} failed on step '{step_name}': {e}"
+                        ));
+                    }
+                },
+            }
+        }
+
+        let mut payload = json!({
+            "ok": true,
+            "action": name,
+            "steps_executed": results.len(),
+            "results": results
+        });
+        if let Some(el) = matched_element {
+            payload["element"] = el;
+        }
+        ToolOutcome::Executed(payload)
     }
 
     async fn dispatch_allowed(
@@ -293,8 +528,7 @@ impl DesktopRuntime {
                         .get("max_results")
                         .and_then(Value::as_u64)
                         .unwrap_or(20) as usize;
-                    let client = AtspiClient::connect().await?;
-                    let items = client.find_elements(query, role, max_results).await?;
+                    let items = self.find_atspi_elements(query, role, max_results).await?;
                     Ok(json!({ "ok": true, "count": items.len(), "elements": items }))
                 }
                 "annotate" => {
@@ -439,6 +673,116 @@ pub fn parse_action_kind(name: &str, args: &Value, out_w: u32, out_h: u32) -> Re
     }
 }
 
+fn expand_click_and_type(args: &Value, out_w: u32, out_h: u32) -> Result<Vec<BatchStep>> {
+    if args.get("text").and_then(Value::as_str).is_none() {
+        bail!("click_and_type requires string 'text'");
+    }
+    expand_click_and_optional_type(args, out_w, out_h)
+}
+
+fn expand_click_and_optional_type(args: &Value, out_w: u32, out_h: u32) -> Result<Vec<BatchStep>> {
+    let click_kind = parse_action_kind("click", args, out_w, out_h)?;
+    let mut steps = vec![BatchStep::Action {
+        name: "click".to_owned(),
+        args: args.clone(),
+        kind: click_kind,
+    }];
+    let clear_first = args
+        .get("clear_first")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = args.get("text").and_then(Value::as_str);
+    let press_enter = args
+        .get("press_enter")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if clear_first || text.is_some() || press_enter {
+        // Brief focus settle so browsers/Electron register caret focus before keys arrive.
+        steps.push(BatchStep::Wait(Duration::from_millis(18)));
+    }
+    if clear_first {
+        let chord_args = json!({ "chord": "ctrl+a" });
+        let kind = parse_action_kind("hotkey", &chord_args, out_w, out_h)?;
+        steps.push(BatchStep::Action {
+            name: "hotkey".to_owned(),
+            args: chord_args,
+            kind,
+        });
+    }
+    if let Some(t) = text
+        && !t.is_empty()
+    {
+        let type_args = json!({ "text": t });
+        let kind = parse_action_kind("type_text", &type_args, out_w, out_h)?;
+        steps.push(BatchStep::Action {
+            name: "type_text".to_owned(),
+            args: type_args,
+            kind,
+        });
+    }
+    if press_enter {
+        let enter_args = json!({ "chord": "Return" });
+        let kind = parse_action_kind("hotkey", &enter_args, out_w, out_h)?;
+        steps.push(BatchStep::Action {
+            name: "hotkey".to_owned(),
+            args: enter_args,
+            kind,
+        });
+    }
+    Ok(steps)
+}
+
+fn expand_batch_steps(args: &Value, out_w: u32, out_h: u32) -> Result<Vec<BatchStep>> {
+    let raw = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("batch requires 'steps' array"))?;
+    if raw.is_empty() {
+        bail!("batch 'steps' must not be empty");
+    }
+    if raw.len() > MAX_BATCH_STEPS {
+        bail!("batch supports at most {MAX_BATCH_STEPS} steps per call");
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, step) in raw.iter().enumerate() {
+        let action = step
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("batch step {idx} missing 'action' string"))?;
+        if action == "wait_ms" {
+            let ms = step
+                .get("ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("batch step {idx} wait_ms requires integer 'ms'"))?
+                .min(MAX_BATCH_WAIT_MS);
+            out.push(BatchStep::Wait(Duration::from_millis(ms)));
+            continue;
+        }
+        const ALLOWED_BATCH_ACTIONS: &[&str] = &[
+            "click",
+            "double_click",
+            "right_click",
+            "drag",
+            "scroll",
+            "type_text",
+            "hotkey",
+            "focus_window",
+        ];
+        if !ALLOWED_BATCH_ACTIONS.contains(&action) {
+            bail!("batch step {idx} unsupported action '{action}'");
+        }
+        let kind = parse_action_kind(action, step, out_w, out_h)
+            .with_context(|| format!("batch step {idx} ({action})"))?;
+        out.push(BatchStep::Action {
+            name: action.to_owned(),
+            args: step.clone(),
+            kind,
+        });
+    }
+    Ok(out)
+}
+
 pub fn build_brain_config(config: &Config, voice_enabled: bool) -> BrainConfig {
     BrainConfig {
         driver: config.driver,
@@ -516,8 +860,29 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
         });
     }
 
-    let mut frame_tick =
-        tokio::time::interval(Duration::from_millis(config.frame_interval_ms.max(200)));
+    // Push an initial screen frame immediately so the model sees the desktop at t=0.
+    if runtime.safety.state == SafetyState::Running
+        && let Ok(frame) = runtime.capture_now(None)
+        && let Ok((jpeg, width, height)) = encode_jpeg_async(
+            frame.clone(),
+            Some(config.max_capture_width),
+            config.jpeg_quality,
+        )
+        .await
+    {
+        last_sent_frame = Some(frame);
+        let _ = brain
+            .send(BrainEventIn::VideoFrame {
+                jpeg,
+                width,
+                height,
+            })
+            .await;
+    }
+
+    let mut burst_until = Instant::now() + BURST_WINDOW;
+    let mut next_frame_at =
+        tokio::time::Instant::now() + adaptive_frame_interval(config.frame_interval_ms, true);
     let mut safety_tick = tokio::time::interval(Duration::from_millis(25));
 
     loop {
@@ -562,7 +927,7 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     PhysicalSignal::None => {}
                 }
             }
-            _ = frame_tick.tick() => {
+            _ = tokio::time::sleep_until(next_frame_at) => {
                 if runtime.safety.state == SafetyState::Running
                     && let Ok(frame) = runtime.capture_now(None)
                 {
@@ -571,12 +936,20 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                         None => true,
                     };
                     if changed
-                        && let Ok((jpeg, width, height)) = frame.encode_jpeg(Some(config.max_capture_width), config.jpeg_quality)
+                        && let Ok((jpeg, width, height)) = encode_jpeg_async(
+                            frame.clone(),
+                            Some(config.max_capture_width),
+                            config.jpeg_quality,
+                        )
+                        .await
                     {
                         last_sent_frame = Some(frame);
                         let _ = brain.send(BrainEventIn::VideoFrame { jpeg, width, height }).await;
                     }
                 }
+                let in_burst = Instant::now() < burst_until;
+                next_frame_at = tokio::time::Instant::now()
+                    + adaptive_frame_interval(config.frame_interval_ms, in_burst);
             }
             Some(pcm) = async {
                 match audio.as_mut() {
@@ -594,6 +967,8 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                 }
             }
             Some(line) = rx_stdin.recv() => {
+                burst_until = Instant::now() + BURST_WINDOW;
+                next_frame_at = tokio::time::Instant::now();
                 let _ = brain.send(BrainEventIn::UserText(line)).await;
             }
             Some(cmd) = rx_hud.recv() => {
@@ -606,6 +981,8 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     }
                     HudCommand::Resume => {
                         runtime.safety.resume();
+                        burst_until = Instant::now() + BURST_WINDOW;
+                        next_frame_at = tokio::time::Instant::now();
                     }
                     HudCommand::Stop => {
                         runtime.safety.terminate();
@@ -623,6 +1000,8 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     }
                     HudCommand::TextSteer { text } => {
                         if !text.trim().is_empty() {
+                            burst_until = Instant::now() + BURST_WINDOW;
+                            next_frame_at = tokio::time::Instant::now();
                             let _ = brain.send(BrainEventIn::UserText(text)).await;
                         }
                     }
@@ -634,6 +1013,19 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                             hud.emit(&HudEvent::ConfirmClear);
                             if let Some((call_id, tool_name, tool_args)) = pending_calls.remove(&id) {
                                 let outcome = runtime.execute_tool(&tool_name, &tool_args, Some(&hud)).await;
+                                let push_frame = matches!(outcome, ToolOutcome::Executed(_))
+                                    && is_mutating_tool(&tool_name);
+                                if push_frame {
+                                    push_post_action_frame(
+                                        &mut runtime,
+                                        brain.as_mut(),
+                                        &mut last_sent_frame,
+                                    )
+                                    .await;
+                                    burst_until = Instant::now() + BURST_WINDOW;
+                                    next_frame_at = tokio::time::Instant::now()
+                                        + adaptive_frame_interval(config.frame_interval_ms, true);
+                                }
                                 send_tool_outcome(brain.as_mut(), call_id, tool_name, outcome).await;
                             }
                         }
@@ -675,6 +1067,9 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     }
                     BrainEventOut::Transcript { role, text, final_turn } => {
                         last_transcript = format!("{role}: {text}");
+                        if role == "user" {
+                            burst_until = Instant::now() + BURST_WINDOW;
+                        }
                         if text_mode {
                             println!("[{role}] {text}");
                         }
@@ -686,6 +1081,17 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
                     BrainEventOut::ToolCall { id, name, args } => {
                         match runtime.execute_tool(&name, &args, Some(&hud)).await {
                             ToolOutcome::Executed(val) => {
+                                if is_mutating_tool(&name) {
+                                    push_post_action_frame(
+                                        &mut runtime,
+                                        brain.as_mut(),
+                                        &mut last_sent_frame,
+                                    )
+                                    .await;
+                                    burst_until = Instant::now() + BURST_WINDOW;
+                                    next_frame_at = tokio::time::Instant::now()
+                                        + adaptive_frame_interval(config.frame_interval_ms, true);
+                                }
                                 let _ = brain.send(BrainEventIn::ToolResult {
                                     call_id: id,
                                     name,
@@ -735,6 +1141,31 @@ pub async fn run_live_session(config: Config, voice: bool, text_mode: bool) -> R
         a.shutdown().await;
     }
     Ok(())
+}
+
+async fn push_post_action_frame(
+    runtime: &mut DesktopRuntime,
+    brain: &mut dyn LiveBrain,
+    last_sent_frame: &mut Option<CapturedFrame>,
+) {
+    tokio::time::sleep(Duration::from_millis(POST_ACTION_SETTLE_MS)).await;
+    if let Ok(frame) = runtime.capture_now(None)
+        && let Ok((jpeg, width, height)) = encode_jpeg_async(
+            frame.clone(),
+            Some(runtime.config.max_capture_width),
+            runtime.config.jpeg_quality,
+        )
+        .await
+    {
+        *last_sent_frame = Some(frame);
+        let _ = brain
+            .send(BrainEventIn::VideoFrame {
+                jpeg,
+                width,
+                height,
+            })
+            .await;
+    }
 }
 
 async fn send_tool_outcome(
@@ -827,10 +1258,12 @@ pub async fn run_bounded_task(
 
     // Send initial screen frame if capture is available.
     if let Ok(frame) = runtime.capture_now(None)
-        && let Ok((jpeg, width, height)) = frame.encode_jpeg(
+        && let Ok((jpeg, width, height)) = encode_jpeg_async(
+            frame,
             Some(runtime.config.max_capture_width),
             runtime.config.jpeg_quality,
         )
+        .await
     {
         let _ = brain
             .send(BrainEventIn::VideoFrame {
@@ -893,20 +1326,25 @@ pub async fn run_bounded_task(
                     is_error,
                 });
 
-                // Refresh frame after action before returning tool result.
-                if let Ok(frame) = runtime.capture_now(None)
-                    && let Ok((jpeg, width, height)) = frame.encode_jpeg(
-                        Some(runtime.config.max_capture_width),
-                        runtime.config.jpeg_quality,
-                    )
-                {
-                    let _ = brain
-                        .send(BrainEventIn::VideoFrame {
-                            jpeg,
-                            width,
-                            height,
-                        })
-                        .await;
+                // Refresh frame after mutating actions (with brief paint settle) before returning tool result.
+                if !is_error && is_mutating_tool(&name) {
+                    tokio::time::sleep(Duration::from_millis(POST_ACTION_SETTLE_MS)).await;
+                    if let Ok(frame) = runtime.capture_now(None)
+                        && let Ok((jpeg, width, height)) = encode_jpeg_async(
+                            frame,
+                            Some(runtime.config.max_capture_width),
+                            runtime.config.jpeg_quality,
+                        )
+                        .await
+                    {
+                        let _ = brain
+                            .send(BrainEventIn::VideoFrame {
+                                jpeg,
+                                width,
+                                height,
+                            })
+                            .await;
+                    }
                 }
 
                 let _ = brain

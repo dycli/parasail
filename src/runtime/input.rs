@@ -222,6 +222,11 @@ impl InputBackend {
         Ok(())
     }
 
+    fn flush(&mut self) -> Result<()> {
+        self.queue.flush().context("Wayland input flush failed")?;
+        Ok(())
+    }
+
     fn ptr(&self) -> Result<&zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1> {
         self.pointer
             .as_ref()
@@ -284,13 +289,13 @@ impl InputBackend {
         count: u32,
     ) -> Result<()> {
         self.move_abs(x, y, out_w, out_h)?;
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(4));
         for i in 0..count.max(1) {
             if i > 0 {
-                thread::sleep(Duration::from_millis(45));
+                thread::sleep(Duration::from_millis(30));
             }
             self.button(button, true)?;
-            thread::sleep(Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(6));
             self.button(button, false)?;
         }
         Ok(())
@@ -307,9 +312,9 @@ impl InputBackend {
     ) -> Result<()> {
         self.move_abs(x1, y1, out_w, out_h)?;
         self.button(BTN_LEFT, true)?;
-        let steps = 10;
+        let steps = 6;
         for step in 1..=steps {
-            thread::sleep(Duration::from_millis(12));
+            thread::sleep(Duration::from_millis(6));
             let nx = x1 + (x2 - x1) * step / steps;
             let ny = y1 + (y2 - y1) * step / steps;
             self.move_abs(nx, ny, out_w, out_h)?;
@@ -387,6 +392,7 @@ impl InputBackend {
         if !text.is_ascii() {
             return self.type_unicode_via_wtype(text);
         }
+        let mut emitted = 0usize;
         for ch in text.chars() {
             let Some((keycode, needs_shift)) = ascii_to_evdev(ch) else {
                 // Unmappable ASCII control char -> ignore cleanly
@@ -395,14 +401,18 @@ impl InputBackend {
             let mods = if needs_shift { MOD_SHIFT } else { 0 };
             self.set_modifiers(mods)?;
             self.send_key_raw(keycode, true)?;
-            self.roundtrip()?;
-            thread::sleep(Duration::from_millis(6));
+            self.flush()?;
+            thread::sleep(Duration::from_millis(1));
             self.send_key_raw(keycode, false)?;
-            self.set_modifiers(0)?;
-            self.roundtrip()?;
-            thread::sleep(Duration::from_millis(4));
+            self.flush()?;
+            thread::sleep(Duration::from_millis(1));
+            emitted += 1;
+            if emitted.is_multiple_of(32) {
+                self.roundtrip()?;
+            }
         }
-        Ok(())
+        self.set_modifiers(0)?;
+        self.roundtrip()
     }
 
     /// Sends a single key or modifier chord such as `"ctrl+c"`, `"alt+tab"`,
@@ -414,8 +424,8 @@ impl InputBackend {
             self.send_key_raw(mod_key, true)?;
         }
         self.send_key_raw(parsed.keycode, true)?;
-        self.roundtrip()?;
-        thread::sleep(Duration::from_millis(16));
+        self.flush()?;
+        thread::sleep(Duration::from_millis(8));
         self.send_key_raw(parsed.keycode, false)?;
         for &mod_key in parsed.mod_keycodes.iter().rev() {
             self.send_key_raw(mod_key, false)?;

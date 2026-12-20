@@ -15,7 +15,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::config::Config;
 use crate::hud::{AnnotationItem, HudCommand, send_ctl_command};
-use crate::runtime::atspi::AtspiClient;
 use crate::runtime::capture::{CropFormat, ZoomRegion, zoom_region};
 use crate::session::{DesktopRuntime, ToolOutcome, run_bounded_task};
 
@@ -286,22 +285,23 @@ impl McpServer {
         })
     }
 
-    async fn tool_atspi_find(&self, args: &Value) -> Value {
+    async fn tool_atspi_find(&mut self, args: &Value) -> Value {
         let query = args.get("query").and_then(Value::as_str);
         let role = args.get("role").and_then(Value::as_str);
         let max_results = args
             .get("max_results")
             .and_then(Value::as_u64)
             .unwrap_or(20) as usize;
-        match AtspiClient::connect().await {
-            Ok(client) => match client.find_elements(query, role, max_results).await {
-                Ok(elements) => mcp_json_ok(json!({
-                    "count": elements.len(),
-                    "elements": elements
-                })),
-                Err(e) => mcp_error(format!("AT-SPI2 query failed: {e}")),
-            },
-            Err(e) => mcp_error(format!("AT-SPI2 unavailable: {e}")),
+        match self
+            .runtime
+            .find_atspi_elements(query, role, max_results)
+            .await
+        {
+            Ok(elements) => mcp_json_ok(json!({
+                "count": elements.len(),
+                "elements": elements
+            })),
+            Err(e) => mcp_error(format!("AT-SPI2 query failed: {e}")),
         }
     }
 
@@ -319,6 +319,9 @@ impl McpServer {
             "type_text",
             "hotkey",
             "focus_window",
+            "click_and_type",
+            "click_element",
+            "batch",
         ];
         if !ALLOWED_ACTIONS.contains(&action) {
             return mcp_error(format!(
@@ -433,13 +436,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "parasail_action",
-            "description": "Perform a Wayland desktop input action (click, double_click, right_click, drag, scroll, type_text, hotkey, focus_window) strictly enforced by SafetyKernel.",
+            "description": "Perform a Wayland desktop input action (click, double_click, right_click, drag, scroll, type_text, hotkey, focus_window, click_and_type, click_element, batch) strictly enforced by SafetyKernel.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["click", "double_click", "right_click", "drag", "scroll", "type_text", "hotkey", "focus_window"]
+                        "enum": ["click", "double_click", "right_click", "drag", "scroll", "type_text", "hotkey", "focus_window", "click_and_type", "click_element", "batch"]
                     },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
@@ -451,9 +454,13 @@ pub fn mcp_tool_definitions() -> Value {
                     "delta_x": { "type": "integer" },
                     "delta_y": { "type": "integer" },
                     "text": { "type": "string" },
+                    "clear_first": { "type": "boolean" },
+                    "press_enter": { "type": "boolean" },
                     "chord": { "type": "string" },
                     "query": { "type": "string" },
-                    "context": { "type": "string" }
+                    "role": { "type": "string" },
+                    "context": { "type": "string" },
+                    "steps": { "type": "array", "items": { "type": "object" } }
                 },
                 "required": ["action"]
             }

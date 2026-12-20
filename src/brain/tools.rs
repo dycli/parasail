@@ -185,6 +185,75 @@ pub fn default_tools() -> Vec<ToolDeclaration> {
             }),
         },
         ToolDeclaration {
+            name: "click_and_type".into(),
+            description: "Click at (x, y), optionally clear the field (ctrl+a), type text, and optionally press Return — all in one fast round-trip.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "Horizontal coordinate (0.0..1.0 normalized or pixel)" },
+                    "y": { "type": "number", "description": "Vertical coordinate (0.0..1.0 normalized or pixel)" },
+                    "normalized": { "type": "boolean" },
+                    "text": { "type": "string", "description": "Text to type after clicking" },
+                    "clear_first": { "type": "boolean", "description": "Send ctrl+a before typing to replace existing text" },
+                    "press_enter": { "type": "boolean", "description": "Press Return after typing" },
+                    "context": { "type": "string", "description": "Short label of the UI control" }
+                },
+                "required": ["x", "y", "text"]
+            }),
+        },
+        ToolDeclaration {
+            name: "click_element".into(),
+            description: "Find the first visible AT-SPI2 UI element matching query/role and click its center immediately (optionally typing text and pressing Return) in one turn.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Substring to match against element name or text" },
+                    "role": { "type": "string", "description": "Optional AT-SPI2 role filter (e.g. button, entry, link)" },
+                    "text": { "type": "string", "description": "Optional text to type after clicking the element" },
+                    "clear_first": { "type": "boolean", "description": "Send ctrl+a before typing" },
+                    "press_enter": { "type": "boolean", "description": "Press Return after typing" }
+                }
+            }),
+        },
+        ToolDeclaration {
+            name: "batch".into(),
+            description: "Execute up to 12 desktop UI steps (click, double_click, right_click, drag, scroll, type_text, hotkey, focus_window, wait_ms) locally in a single fast turn.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of action objects, each with an 'action' field and its parameters.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["click", "double_click", "right_click", "drag", "scroll", "type_text", "hotkey", "focus_window", "wait_ms"]
+                                },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "x1": { "type": "number" },
+                                "y1": { "type": "number" },
+                                "x2": { "type": "number" },
+                                "y2": { "type": "number" },
+                                "normalized": { "type": "boolean" },
+                                "delta_x": { "type": "integer" },
+                                "delta_y": { "type": "integer" },
+                                "text": { "type": "string" },
+                                "chord": { "type": "string" },
+                                "query": { "type": "string" },
+                                "context": { "type": "string" },
+                                "ms": { "type": "integer", "description": "Delay in milliseconds (max 1000) for wait_ms" }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }),
+        },
+        ToolDeclaration {
             name: "ask_bridge".into(),
             description: "Delegate a complex coding, research, or background request to Bridge (Libri gateway).".into(),
             parameters: json!({
